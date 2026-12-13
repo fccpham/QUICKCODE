@@ -2,10 +2,9 @@ import { NextResponse } from "next/server";
 import { getMailtmCodeBulk } from "@/lib/mailtm.server";
 import type { MailtmLineInput } from "@/lib/token-lines";
 
-// Run on Vercel Edge Network (Cloudflare edge POPs) instead of AWS Lambda (AS16509)
-// so api.mail.tm does not reject requests from shared AWS datacenter IPs with HTTP 403.
-export const runtime = "edge";
-export const preferredRegion = ["sin1", "hkg1", "hnd1"];
+export const runtime = "nodejs";
+export const preferredRegion = ["sin1", "hnd1"];
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   try {
@@ -13,6 +12,7 @@ export async function POST(request: Request) {
       items?: unknown;
       tokens?: unknown;
       filter?: unknown;
+      proxy?: unknown;
     };
 
     let items: MailtmLineInput[] = [];
@@ -49,7 +49,9 @@ export async function POST(request: Request) {
     }
 
     const filter = typeof body.filter === "string" ? body.filter : "";
-    const results = await getMailtmCodeBulk(items, filter);
+    const proxy = typeof body.proxy === "string" ? body.proxy : "";
+
+    const results = await getMailtmCodeBulk(items, filter, proxy);
     return NextResponse.json({ results });
   } catch (err) {
     return NextResponse.json(

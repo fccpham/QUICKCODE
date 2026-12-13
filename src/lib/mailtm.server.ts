@@ -1,4 +1,6 @@
+import { fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import { extractOtpFromEmail } from "@/lib/otp";
+import { getProxyAgent, parseProxyList } from "@/lib/proxy.server";
 import type { MailtmLineInput } from "@/lib/token-lines";
 
 export type MailRow = {
@@ -43,7 +45,7 @@ const MAILTM_API_BASE = (
   process.env.MAILTM_API_BASE || "https://api.mail.tm"
 ).replace(/\/+$/, "");
 
-const REQUEST_TIMEOUT_MS = 18_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 // Mail.tm enforces 8 QPS per IP (https://docs.mail.tm/getting-started/error-handling)
 const MIN_REQUEST_INTERVAL_MS = 150;
 const CONCURRENCY_LIMIT = 4;
@@ -53,15 +55,20 @@ const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 let nextAllowedSlot = 0;
+let proxyRoundRobin = 0;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function acquireRateLimitSlot(): Promise<void> {
+async function acquireRateLimitSlot(proxyCount: number): Promise<void> {
+  const effectiveInterval =
+    proxyCount > 1
+      ? Math.max(40, Math.floor(MIN_REQUEST_INTERVAL_MS / proxyCount))
+      : MIN_REQUEST_INTERVAL_MS;
   const now = Date.now();
   const scheduled = Math.max(now, nextAllowedSlot);
-  nextAllowedSlot = scheduled + MIN_REQUEST_INTERVAL_MS;
+  nextAllowedSlot = scheduled + effectiveInterval;
   const waitMs = scheduled - now;
   if (waitMs > 0) {
     await sleep(waitMs);
@@ -74,13 +81,14 @@ async function mailtmRequest(
     method?: "GET" | "POST";
     token?: string;
     body?: Record<string, unknown>;
+    proxies?: string[];
   } = {}
-): Promise<Response> {
-  const { method = "GET", token, body } = options;
+): Promise<UndiciResponse> {
+  const { method = "GET", token, body, proxies = [] } = options;
   let attempt = 0;
 
   while (true) {
-    await acquireRateLimitSlot();
+    await acquireRateLimitSlot(proxies.length);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -98,12 +106,18 @@ async function mailtmRequest(
         headers["Content-Type"] = "application/json";
       }
 
-      const res = await fetch(`${MAILTM_API_BASE}${path}`, {
+      const proxyUrl =
+        proxies.length > 0
+          ? proxies[proxyRoundRobin++ % proxies.length]
+          : undefined;
+      const dispatcher = proxyUrl ? getProxyAgent(proxyUrl) : undefined;
+
+      const res = await undiciFetch(`${MAILTM_API_BASE}${path}`, {
         method,
         headers,
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
-        cache: "no-store",
+        dispatcher,
       });
 
       if (res.status === 429 && attempt < MAX_RETRIES_ON_429) {
@@ -138,21 +152,19 @@ async function mailtmRequest(
   }
 }
 
-/**
- * Authenticates via POST /token (https://docs.mail.tm/getting-started/authentication)
- * when email + password are available (e.g. 5-field or 2-field input).
- */
 async function obtainMailtmToken(
   address: string,
-  password: string
+  password: string,
+  proxies: string[]
 ): Promise<{ token: string | null; error: string | null }> {
   const res = await mailtmRequest("/token", {
     method: "POST",
     body: { address, password },
+    proxies,
   });
 
   if (!res.ok) {
-    return { token: null, error: await parseMailtmError(res) };
+    return { token: null, error: await parseMailtmError(res, proxies.length > 0) };
   }
 
   const data = (await res.json()) as { token?: string };
@@ -163,7 +175,10 @@ async function obtainMailtmToken(
   return { token: data.token, error: null };
 }
 
-async function parseMailtmError(res: Response): Promise<string> {
+async function parseMailtmError(
+  res: UndiciResponse,
+  usedProxy: boolean
+): Promise<string> {
   let raw = "";
   try {
     raw = await res.text();
@@ -194,13 +209,17 @@ async function parseMailtmError(res: Response): Promise<string> {
     if (apiMsg) {
       return `Mail.tm từ chối quyền truy cập (403: ${apiMsg})`;
     }
-    const serverHdr = res.headers.get("server") || "";
-    const detail = serverHdr ? ` [${serverHdr}]` : "";
-    return `Mail.tm chặn IP máy chủ hoặc tài khoản đã bị khóa (HTTP 403${detail})`;
+    return usedProxy
+      ? "IP Proxy hiện tại bị Mail.tm chặn (HTTP 403) — hãy đổi Proxy IP sạch khác"
+      : "IP máy chủ Vercel bị Mail.tm chặn (HTTP 403) — hãy cấu hình Proxy riêng (MAILTM_PROXY_URL hoặc ô Proxy)";
   }
 
   if (res.status === 404) {
     return "Tài khoản hoặc thư Mail.tm không tồn tại (404)";
+  }
+
+  if (res.status === 407) {
+    return "Proxy yêu cầu xác thực hoặc sai user:pass Proxy (HTTP 407)";
   }
 
   if (res.status === 422) {
@@ -234,14 +253,14 @@ function matchesFilter(msg: MailtmListItem, filter: string): boolean {
 
 async function getCodeForSingleItem(
   item: MailtmLineInput,
-  filter: string
+  filter: string,
+  proxies: string[]
 ): Promise<MailRow> {
   let token = (item.token ?? "").trim().replace(/^Bearer\s+/i, "").trim();
 
   try {
-    // If no token provided but address + password exist, authenticate via POST /token
     if (!token && item.address && item.password) {
-      const auth = await obtainMailtmToken(item.address, item.password);
+      const auth = await obtainMailtmToken(item.address, item.password, proxies);
       if (!auth.token) {
         return { code: null, error: auth.error || "Đăng nhập Mail.tm thất bại" };
       }
@@ -256,22 +275,24 @@ async function getCodeForSingleItem(
     }
 
     // 1. GET /messages (https://docs.mail.tm/api/messages#get-messages)
-    let listRes = await mailtmRequest("/messages?page=1", { token });
+    let listRes = await mailtmRequest("/messages?page=1", { token, proxies });
 
-    // If token returned 401 and we have address + password (e.g. 5-field record),
-    // automatically refresh token via POST /token and retry once.
     if (listRes.status === 401 && item.address && item.password) {
-      const refreshed = await obtainMailtmToken(item.address, item.password);
+      const refreshed = await obtainMailtmToken(
+        item.address,
+        item.password,
+        proxies
+      );
       if (refreshed.token) {
         token = refreshed.token;
-        listRes = await mailtmRequest("/messages?page=1", { token });
+        listRes = await mailtmRequest("/messages?page=1", { token, proxies });
       }
     }
 
     if (!listRes.ok) {
       return {
         code: null,
-        error: await parseMailtmError(listRes),
+        error: await parseMailtmError(listRes, proxies.length > 0),
       };
     }
 
@@ -289,7 +310,6 @@ async function getCodeForSingleItem(
       };
     }
 
-    // Sort newest first by createdAt
     const sorted = [...rawItems].sort((a, b) => {
       const ta = a.createdAt ? Date.parse(a.createdAt) : 0;
       const tb = b.createdAt ? Date.parse(b.createdAt) : 0;
@@ -311,7 +331,7 @@ async function getCodeForSingleItem(
     for (const msg of candidates.slice(0, 3)) {
       const detailRes = await mailtmRequest(
         `/messages/${encodeURIComponent(msg.id)}`,
-        { token }
+        { token, proxies }
       );
 
       if (detailRes.ok) {
@@ -344,26 +364,47 @@ async function getCodeForSingleItem(
     if (err instanceof Error && err.name === "AbortError") {
       return {
         code: null,
-        error: "Quá thời gian chờ phản hồi từ Mail.tm",
+        error:
+          proxies.length > 0
+            ? "Quá thời gian chờ kết nối qua Proxy (kiểm tra lại Proxy có đang hoạt động không)"
+            : "Quá thời gian chờ phản hồi từ Mail.tm",
       };
     }
+    const msg = err instanceof Error ? err.message : "Lỗi kết nối Mail.tm";
     return {
       code: null,
-      error: err instanceof Error ? err.message : "Lỗi kết nối Mail.tm",
+      error:
+        proxies.length > 0 && /fetch failed|ECONN|ENOTFOUND|proxy/i.test(msg)
+          ? `Không kết nối được Proxy (${msg})`
+          : msg,
     };
   }
 }
 
 /**
  * Bulk fetches OTP codes for up to 100 Mail.tm items while strictly preserving 1-to-1 array order.
+ * Uses user-provided `proxyOverride` if set, otherwise falls back to `process.env.MAILTM_PROXY_URL`.
  */
 export async function getMailtmCodeBulk(
   items: MailtmLineInput[],
-  filter = ""
+  filter = "",
+  proxyOverride?: string
 ): Promise<MailRow[]> {
   if (items.length === 0) return [];
   if (items.length > 100) {
     throw new Error("Tối đa 100 dòng mỗi lần đọc.");
+  }
+
+  const rawProxySource =
+    proxyOverride && proxyOverride.trim().length > 0
+      ? proxyOverride
+      : process.env.MAILTM_PROXY_URL || "";
+
+  const proxies = parseProxyList(rawProxySource);
+  if (rawProxySource.trim().length > 0 && proxies.length === 0) {
+    throw new Error(
+      "Định dạng Proxy không hợp lệ. Dùng: ip:port:user:pass hoặc http://user:pass@ip:port"
+    );
   }
 
   const results: MailRow[] = new Array(items.length);
@@ -373,7 +414,7 @@ export async function getMailtmCodeBulk(
     while (true) {
       const idx = cursor++;
       if (idx >= items.length) break;
-      results[idx] = await getCodeForSingleItem(items[idx], filter);
+      results[idx] = await getCodeForSingleItem(items[idx], filter, proxies);
     }
   }
 

@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowRight,
   CheckCheck,
   Clipboard,
+  Globe,
   LoaderCircle,
   Mail,
   ScanLine,
@@ -345,14 +346,38 @@ function HotmailPanel() {
 
 type MailRow = { code: string | null; error: string | null };
 
-const MAILTM_CHUNK_SIZE = 10;
+const MAILTM_CHUNK_SIZE = 15;
+const MAILTM_PROXY_STORAGE_KEY = "quickcode.mailtmProxy";
 
 function MailtmPanel() {
   const [tokensText, setTokensText] = useState("");
+  const [proxyText, setProxyText] = useState("");
   const [results, setResults] = useState<MailRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(MAILTM_PROXY_STORAGE_KEY);
+      if (saved) setProxyText(saved);
+    } catch {
+      /* noop */
+    }
+  }, []);
+
+  const onProxyChange = (val: string) => {
+    setProxyText(val);
+    try {
+      if (val.trim()) {
+        window.localStorage.setItem(MAILTM_PROXY_STORAGE_KEY, val);
+      } else {
+        window.localStorage.removeItem(MAILTM_PROXY_STORAGE_KEY);
+      }
+    } catch {
+      /* noop */
+    }
+  };
 
   const lines = tokensText
     .split(/\r?\n/)
@@ -382,7 +407,11 @@ function MailtmPanel() {
         const res = await fetch("/api/mailtm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ items: chunk, filter: "" }),
+          body: JSON.stringify({
+            items: chunk,
+            filter: "",
+            proxy: proxyText.trim() || undefined,
+          }),
         });
 
         const data = (await res.json()) as {
@@ -441,6 +470,31 @@ function MailtmPanel() {
             Tối đa 100 dòng mỗi lần đọc.
           </p>
         )}
+
+        <div className="mt-4">
+          <label
+            htmlFor="mailtm-proxy"
+            className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground"
+          >
+            <span className="flex items-center gap-1.5">
+              <Globe className="size-3.5 text-primary" />
+              Proxy riêng (tùy chọn — bỏ trống nếu đã cài{" "}
+              <code className="rounded bg-muted px-1 font-mono text-[11px]">
+                MAILTM_PROXY_URL
+              </code>
+              )
+            </span>
+          </label>
+          <input
+            id="mailtm-proxy"
+            type="text"
+            value={proxyText}
+            onChange={(e) => onProxyChange(e.target.value)}
+            spellCheck={false}
+            placeholder="ip:port:user:pass hoặc http://user:pass@ip:port (nhiều proxy cách nhau dấu phẩy)"
+            className="h-10 w-full rounded-lg border border-input bg-background/60 px-3 font-mono text-xs outline-none transition-colors focus:border-primary focus:ring-1 focus:ring-primary"
+          />
+        </div>
 
         <div className="mt-5 flex flex-wrap gap-2">
           <button
