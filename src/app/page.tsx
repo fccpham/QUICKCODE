@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Zap,
 } from "lucide-react";
-import { extractMailtmToken } from "@/lib/token-lines";
+import { parseMailtmLine } from "@/lib/token-lines";
 
 type Mode = "hotmail" | "mailtm";
 
@@ -345,7 +345,7 @@ function HotmailPanel() {
 
 type MailRow = { code: string | null; error: string | null };
 
-const MAILTM_CHUNK_SIZE = 20;
+const MAILTM_CHUNK_SIZE = 10;
 
 function MailtmPanel() {
   const [tokensText, setTokensText] = useState("");
@@ -374,15 +374,15 @@ function MailtmPanel() {
     setCopied("");
 
     try {
-      const extractedTokens = lines.map(extractMailtmToken);
+      const parsedItems = lines.map(parseMailtmLine);
       const aggregated: MailRow[] = [];
 
-      for (let i = 0; i < extractedTokens.length; i += MAILTM_CHUNK_SIZE) {
-        const chunk = extractedTokens.slice(i, i + MAILTM_CHUNK_SIZE);
+      for (let i = 0; i < parsedItems.length; i += MAILTM_CHUNK_SIZE) {
+        const chunk = parsedItems.slice(i, i + MAILTM_CHUNK_SIZE);
         const res = await fetch("/api/mailtm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tokens: chunk, filter: "" }),
+          body: JSON.stringify({ items: chunk, filter: "" }),
         });
 
         const data = (await res.json()) as {

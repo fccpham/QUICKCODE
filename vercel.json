@@ -1,8 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "regions": ["sin1"],
   "functions": {
-    "src/app/api/**/*.ts": {
+    "src/app/api/hotmail/route.ts": {
       "maxDuration": 60
     }
   }

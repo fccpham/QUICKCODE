@@ -1,36 +1,78 @@
 /**
- * Line parsers for Mail.tm tokens and Hotmail/Outlook account records.
+ * Line parsers for Mail.tm tokens/accounts and Hotmail/Outlook account records.
  */
 
 const JWT_REGEX = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const EMAIL_CHECK = /^[^\s@|]+@[^\s@|]+\.[^\s@|]+$/;
+
+export type MailtmLineInput = {
+  token: string;
+  address?: string;
+  password?: string;
+};
 
 /**
- * Extracts a Mail.tm Bearer JWT token from:
- * - Raw token line: `eyJ...` or `Bearer eyJ...`
+ * Parses a Mail.tm input line supporting:
+ * - Raw JWT token: `eyJ...` or `Bearer eyJ...`
  * - 5-field pipe record: `user|pass|email|passmail|token`
- * - Any pipe-separated record where the last column is the Mail.tm token
+ * - 2-field pipe record: `email|passmail` (auto-login via POST /token)
+ * - Any pipe record ending with a JWT token (e.g. `email|passmail|token`)
  */
-export function extractMailtmToken(line: string): string {
+export function parseMailtmLine(line: string): MailtmLineInput {
   const trimmed = line.trim();
-  if (!trimmed) return "";
+  if (!trimmed) return { token: "" };
 
   if (!trimmed.includes("|")) {
-    return trimmed.replace(/^Bearer\s+/i, "").trim();
+    return { token: trimmed.replace(/^Bearer\s+/i, "").trim() };
   }
 
-  const parts = trimmed.split("|");
-  // Standard 5-field record (token at index 4) or any pipe record ending with token
-  const candidate = (parts.length === 5 ? parts[4] : parts[parts.length - 1])
-    ?.trim()
-    .replace(/^Bearer\s+/i, "")
-    .trim();
+  const parts = trimmed.split("|").map((p) => p.trim());
 
-  if (!candidate) return "";
-  if (JWT_REGEX.test(candidate)) return candidate;
-  // If 5 fields and non-empty token column, pass it through so server validates and reports cleanly
-  if (parts.length === 5 && !candidate.includes("@")) return candidate;
+  // 2-field: email|password (no JWT token -> backend calls POST /token)
+  if (parts.length === 2 && EMAIL_CHECK.test(parts[0]) && parts[1]) {
+    if (JWT_REGEX.test(parts[1])) {
+      return { token: parts[1], address: parts[0] };
+    }
+    return { token: "", address: parts[0], password: parts[1] };
+  }
 
-  return "";
+  // Standard 5-field record: user|pass|email|passmail|token
+  if (parts.length === 5) {
+    const address = EMAIL_CHECK.test(parts[2]) ? parts[2] : undefined;
+    const password = address && parts[3] ? parts[3] : undefined;
+    const candidate = parts[4].replace(/^Bearer\s+/i, "").trim();
+    const token =
+      candidate && (JWT_REGEX.test(candidate) || !candidate.includes("@"))
+        ? candidate
+        : "";
+    return { token, address, password };
+  }
+
+  // Generic pipe record: check if last field is JWT token, and extract email/password if present
+  const last = parts[parts.length - 1].replace(/^Bearer\s+/i, "").trim();
+  const emailIdx = parts.findIndex((p) => EMAIL_CHECK.test(p));
+  const address = emailIdx !== -1 ? parts[emailIdx] : undefined;
+  const password =
+    emailIdx !== -1 && emailIdx + 1 < parts.length - 1
+      ? parts[emailIdx + 1]
+      : undefined;
+
+  if (JWT_REGEX.test(last)) {
+    return { token: last, address, password };
+  }
+
+  if (address && emailIdx + 1 < parts.length && parts[emailIdx + 1]) {
+    return { token: "", address, password: parts[emailIdx + 1] };
+  }
+
+  return { token: "" };
+}
+
+/**
+ * Extracts a Mail.tm Bearer JWT token from a raw token line or pipe-separated record.
+ */
+export function extractMailtmToken(line: string): string {
+  return parseMailtmLine(line).token;
 }
 
 export type ParsedHotmailAccount =
@@ -48,8 +90,6 @@ export type ParsedHotmailAccount =
       email: string;
       error: string;
     };
-
-const EMAIL_CHECK = /^[^\s@|]+@[^\s@|]+\.[^\s@|]+$/;
 
 /**
  * Parses a Hotmail/Outlook input line into the normalized format required by smail1s.com:
@@ -110,7 +150,7 @@ export function parseHotmailLine(rawLine: string): ParsedHotmailAccount {
     };
   }
 
-  // Case 3: `email|refresh_token|client_id` (2 remaining fields, where remaining[0] is long refresh_token)
+  // Case 3: `email|refresh_token|client_id` (2 remaining fields)
   if (remaining.length === 2) {
     const [refreshToken, clientId] = remaining;
     if (!refreshToken || !clientId) {
@@ -131,7 +171,7 @@ export function parseHotmailLine(rawLine: string): ParsedHotmailAccount {
     };
   }
 
-  // Case 4: Standard `email|passmail|refresh_token|client_id` (or `user|pass|email|passmail|refresh_token|client_id`, or trailing recovery fields)
+  // Case 4: Standard `email|passmail|refresh_token|client_id` (or 6-field / recovery trailing)
   const passmail = remaining[0] || "nopass";
   const refreshToken = remaining[1];
   const clientId = remaining[2];
