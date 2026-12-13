@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { processHotmailLines } from "@/lib/hotmail.server";
 
 export const runtime = "nodejs";
+export const preferredRegion = ["sin1", "hnd1"];
 export const maxDuration = 60;
 
 export async function POST(request: Request) {

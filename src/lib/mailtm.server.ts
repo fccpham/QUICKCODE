@@ -23,6 +23,7 @@ type MailtmListResponse = {
   member?: MailtmListItem[];
   "hydra:totalItems"?: number;
   totalItems?: number;
+  "hydra:description"?: string;
   message?: string;
   detail?: string;
 };
@@ -39,10 +40,12 @@ type MailtmMessageDetail = {
 
 const MAILTM_API_BASE = "https://api.mail.tm";
 const REQUEST_TIMEOUT_MS = 20_000;
-// Mail.tm enforces an 8 QPS quota per IP address (https://docs.mail.tm/)
-const MIN_REQUEST_INTERVAL_MS = 140; // ~7.1 QPS max per server instance
+const MIN_REQUEST_INTERVAL_MS = 160;
 const CONCURRENCY_LIMIT = 4;
 const MAX_RETRIES_ON_429 = 4;
+
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 let nextAllowedSlot = 0;
 
@@ -51,7 +54,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Token-bucket pacer so concurrent workers stay smoothly within Mail.tm's 8 QPS per-IP rate limit.
+ * Pacer so concurrent workers stay within Mail.tm's per-IP rate limit.
  */
 async function acquireRateLimitSlot(): Promise<void> {
   const now = Date.now();
@@ -77,7 +80,11 @@ async function mailtmFetch(path: string, token: string): Promise<Response> {
         method: "GET",
         headers: {
           Authorization: `Bearer ${token}`,
-          Accept: "application/ld+json, application/json",
+          Accept: "application/json, application/ld+json",
+          "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+          Origin: "https://mail.tm",
+          Referer: "https://mail.tm/",
+          "User-Agent": BROWSER_USER_AGENT,
         },
         signal: controller.signal,
         cache: "no-store",
@@ -87,9 +94,10 @@ async function mailtmFetch(path: string, token: string): Promise<Response> {
         attempt++;
         const retryAfterHeader = res.headers.get("retry-after");
         const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-        const backoffMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-          ? retryAfterSec * 1000
-          : 700 * Math.pow(1.8, attempt - 1) + Math.random() * 250;
+        const backoffMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? retryAfterSec * 1000
+            : 900 * Math.pow(1.8, attempt - 1) + Math.random() * 300;
         await sleep(backoffMs);
         continue;
       }
@@ -112,6 +120,53 @@ async function mailtmFetch(path: string, token: string): Promise<Response> {
       clearTimeout(timer);
     }
   }
+}
+
+async function parseMailtmError(res: Response): Promise<string> {
+  let raw = "";
+  try {
+    raw = await res.text();
+  } catch {
+    /* ignore */
+  }
+
+  let apiMsg = "";
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as {
+        message?: string;
+        detail?: string;
+        "hydra:description"?: string;
+      };
+      apiMsg =
+        parsed["hydra:description"] || parsed.detail || parsed.message || "";
+    } catch {
+      /* non-JSON body (e.g. WAF / Caddy / Cloudflare HTML) */
+    }
+  }
+
+  if (res.status === 401) {
+    return "Token không hợp lệ hoặc đã hết hạn (401)";
+  }
+
+  if (res.status === 403) {
+    if (apiMsg) {
+      return `Tài khoản Mail.tm bị từ chối quyền / đã bị khóa (403: ${apiMsg})`;
+    }
+    return "Mail.tm chặn truy cập từ IP máy chủ hoặc tài khoản đã bị xóa/khóa (HTTP 403)";
+  }
+
+  if (res.status === 404) {
+    return "Tài khoản hoặc hộp thư Mail.tm không còn tồn tại (404)";
+  }
+
+  if (res.status === 429) {
+    return "Quá giới hạn tốc độ Mail.tm (429), vui lòng chờ vài giây rồi thử lại";
+  }
+
+  return apiMsg
+    ? `Lỗi API Mail.tm (${res.status}: ${apiMsg})`
+    : `Lỗi API Mail.tm (HTTP ${res.status})`;
 }
 
 function matchesFilter(msg: MailtmListItem, filter: string): boolean {
@@ -145,28 +200,16 @@ async function getCodeForSingleToken(
     // 1. GET /messages (https://docs.mail.tm/api/messages#get-messages)
     const listRes = await mailtmFetch("/messages?page=1", token);
 
-    if (listRes.status === 401) {
-      return {
-        code: null,
-        error: "Token không hợp lệ hoặc đã hết hạn (401)",
-      };
-    }
-
-    if (listRes.status === 429) {
-      return {
-        code: null,
-        error: "Quá giới hạn tốc độ Mail.tm (429), vui lòng thử lại",
-      };
-    }
-
     if (!listRes.ok) {
       return {
         code: null,
-        error: `Lỗi API Mail.tm (HTTP ${listRes.status})`,
+        error: await parseMailtmError(listRes),
       };
     }
 
-    const listData = (await listRes.json()) as MailtmListResponse | MailtmListItem[];
+    const listData = (await listRes.json()) as
+      | MailtmListResponse
+      | MailtmListItem[];
     const rawItems: MailtmListItem[] = Array.isArray(listData)
       ? listData
       : listData["hydra:member"] ?? listData.member ?? [];
@@ -196,7 +239,8 @@ async function getCodeForSingleToken(
       };
     }
 
-    // Check up to the 3 newest messages via GET /messages/{id}
+    // Fast-path: if the newest message's subject already clearly contains an OTP,
+    // we still check GET /messages/{id} first for full body accuracy, with list intro as fallback.
     for (const item of candidates.slice(0, 3)) {
       const detailRes = await mailtmFetch(
         `/messages/${encodeURIComponent(item.id)}`,
@@ -215,7 +259,6 @@ async function getCodeForSingleToken(
           return { code, error: null };
         }
       } else {
-        // Fallback to list subject + intro if detail fetch failed transiently
         const fallbackCode = extractOtpFromEmail({
           subject: item.subject,
           intro: item.intro,
